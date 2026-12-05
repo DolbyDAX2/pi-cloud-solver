@@ -1,0 +1,14 @@
+{
+  "name": "pi-cloud-solver",
+  "version": "1.0.0",
+  "description": "Reverse Subagent / Isolated Cloud Solver extension for the Pi coding agent",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./extensions/cloud-solver.ts"
+    ]
+  }
+}
