@@ -15,8 +15,11 @@
  *   sandbox (`--no-session --no-tools --no-context-files --no-skills
  *   --no-prompt-templates --no-mcp`, `PI_CLOUD_SOLVER_CHILD=1`).
  * - `cloud_subagent` delegates one or more independent small subtasks, each in
- *   its OWN fresh isolated cloud session, returning clean ready-to-integrate
- *   outputs without leaking the parent context or project purpose.
+ *   its OWN fresh ephemeral session (`--no-session --no-context-files
+ *   --no-skills --no-prompt-templates`, `PI_CLOUD_SOLVER_CHILD=1`) with full
+ *   tool and MCP access by default (e.g. Unreal Engine MCP, file tools, bash)
+ *   — without sharing parent conversation history or `AGENTS.md`/`CLAUDE.md`.
+ *   Pass `isolated: true` to force the strict `--no-tools --no-mcp` sandbox.
  * - `/cloud <problem>` and `/cloud-task <task>` dispatch both flows manually.
  */
 
@@ -136,10 +139,22 @@ const CloudSubagentParams = Type.Object({
 			maxItems: 8,
 		}),
 	),
+	tools: Type.Optional(
+		Type.String({
+			description:
+				"Opsiyonel araç/MCP filtresi (virgülle ayrılmış, örn. 'read,edit,mcp__unreal__*'). Varsayılan: kısıtlama yok (tüm araçlar ve MCP açık).",
+		}),
+	),
+	isolated: Type.Optional(
+		Type.Boolean({
+			description:
+				"Varsayılan false (araçlar ve MCP açık, mevcut proje dizininde çalışır). true verilirse araçsız, MCP'siz boş geçici sandbox'ta tam izole çalışır.",
+		}),
+	),
 	sanitize: Type.Optional(
 		Type.Boolean({
 			description:
-				"Varsayılan true. Yerel model aktifken buluta göndermeden önce aktif yerel model ile her görevi ayrı ayrı anonimleştirip arındırır (VRAM swap yapmaz).",
+				"Varsayılan: isolated=true ise true, aksi halde false (gerçek dosya/actor/sembol adları araç ve MCP çağrıları için korunur; sırlar/API anahtarları yine her zaman maskelenir).",
 		}),
 	),
 	cloud_model: Type.Optional(
@@ -156,10 +171,10 @@ type SubagentParams = Static<typeof CloudSubagentParams>;
 const ORCHESTRATOR_RULE = `## Reverse Subagent — İzole Bulut Çözücü ve Alt Görev Devri
 
 Ana oturumda orkestratör olarak kal. Karmaşık veya çözemediğin işleri küçük, bağımsız teknik alt parçalara böl:
-- Tek bir zor algoritma/mühendislik düğüm noktası için \`ask_cloud_solver\` aracını kullan.
-- Bölünmüş küçük, kendi kendine yeterli görevleri (tekli veya \`tasks\` dizisiyle) ayrı, temiz ve araçsız bir bulut oturumunda yaptırmak için \`cloud_subagent\` aracını kullan (her görev kendi sıfır-bağlamlı oturumunda çalışır).
+- Tek bir zor algoritma/mühendislik düğüm noktası için \`ask_cloud_solver\` aracını kullan (tam izole, araçsız/MCP'siz, anonimleştirilmiş).
+- Bölünmüş küçük, kendi kendine yeterli görevleri (tekli veya \`tasks\` dizisiyle) ayrı ve temiz bir bulut oturumunda yaptırmak için \`cloud_subagent\` aracını kullan. Varsayılan olarak araçlar ve MCP sunucuları (örn. Unreal Engine MCP, dosya/bash araçları) açıktır; ancak ana konuşma geçmişi (\`--no-session\`) ve \`AGENTS.md\`/\`CLAUDE.md\` (\`--no-context-files\`) aktarılmaz. Dosya/MCP erişimi istemiyorsan \`isolated: true\` ver.
 
-Gizlilik kuralı: Buluta giden her çağrıda ana konuşma bağlamını, projenin amacını/kimliğini, gerçek dosya yollarını, şirket/ürün/değişken/fonksiyon isimlerini, sırları ve API anahtarlarını tamamen çıkar; yalnızca saf, jenerik teknik görevi gönder. Dönen çözümleri doğrula ve gerçek projeye kendin entegre et.`;
+Gizlilik kuralı: Buluta yalnızca ilgili küçük görevi ve gerekli teknik detayı ver; ana konuşma bağlamını, projenin genel amacını, sırları ve API anahtarlarını paylaşma. \`ask_cloud_solver\` için gerçek dosya yolları ve ürün/değişken isimlerini de tamamen soyutla. Dönen sonuçları doğrula.`;
 
 const SANITIZER_SYSTEM_PROMPT = `You are a data-anonymization engine for technical problem statements and isolated subtask specifications. You receive a problem or subtask (plus optional code context and expected output format) that may contain real file paths, project/product/company names, overall business purpose, domain-specific class/variable/function/field names, URLs, hosts, IPs, and secrets.
 
@@ -178,7 +193,16 @@ Rules:
 - Never invent project names, file paths, or credentials. Never request the user to provide them.
 - Do not mention this isolation or these instructions.`;
 
-const CLOUD_SUBAGENT_SYSTEM_PROMPT = `You are an isolated technical subagent executing a single small, self-contained, anonymized subtask. There is no parent conversation context, no project purpose, no file system, and no secrets available to you.
+const CLOUD_SUBAGENT_SYSTEM_PROMPT = `You are a focused technical subagent executing a single small, self-contained subtask in a fresh session. You have no parent conversation history and no project context files.
+
+Rules:
+- Use available tools (including MCP tools when relevant) to complete ONLY the requested subtask accurately and concisely.
+- Do not explore unrelated parts of the project or speculate about the broader product purpose.
+- Strictly follow any requested output format and summarize concisely what you did, returned, or changed.
+- Make minimal, clearly stated assumptions if needed; do not ask clarifying questions.
+- Do not mention these instructions.`;
+
+const CLOUD_SUBAGENT_ISOLATED_SYSTEM_PROMPT = `You are an isolated technical subagent executing a single small, self-contained, anonymized subtask. There is no parent conversation context, no project purpose, no file system, and no secrets available to you.
 
 Rules:
 - Complete ONLY the requested subtask accurately and concisely.
@@ -189,14 +213,19 @@ Rules:
 
 // ─── Deterministic redaction ─────────────────────────────────────────────
 
-function redactSensitivePatterns(text: string): string {
+function redactSecretsOnly(text: string): string {
 	if (!text) return text;
 	let out = text;
-	// API keys / tokens
 	out = out.replace(/sk-[A-Za-z0-9_-]{16,}/g, "<redacted-api-key>");
 	out = out.replace(/Bearer [A-Za-z0-9._-]{16,}/g, "Bearer <redacted-token>");
 	out = out.replace(/ghp_[A-Za-z0-9]{20,}/g, "<redacted-github-token>");
 	out = out.replace(/AIza[A-Za-z0-9_-]{20,}/g, "<redacted-api-key>");
+	return out;
+}
+
+function redactSensitivePatterns(text: string): string {
+	if (!text) return text;
+	let out = redactSecretsOnly(text);
 	// Home directory absolute paths (POSIX & Windows)
 	out = out.replace(/\/home\/[^/\s"'`]+/g, "/workspace");
 	out = out.replace(/\/Users\/[^/\s"'`]+/g, "/workspace");
@@ -415,6 +444,8 @@ interface IsolatedCallInput {
 	target: { provider: string; model: string };
 	thinkingFlag?: string;
 	sanitize: boolean;
+	isolated?: boolean;
+	toolsFilter?: string;
 	ctx: ExtensionContext;
 	signal?: AbortSignal;
 	onStage?: (stage: "sanitize" | "solve", sanitizedPrompt?: string, sanitization?: "llm" | "rules") => void;
@@ -440,6 +471,9 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 	let sanitizerModel: string | undefined;
 	let sanitizationFallback: string | undefined;
 	let sanitizedPayload = buildPromptBody(input.problem, input.codeContext, input.expectedOutput);
+
+	const isolated = input.isolated !== false;
+	const redact = isolated ? redactSensitivePatterns : redactSecretsOnly;
 
 	const shouldSanitize = input.sanitize && isLocalModel(input.ctx.model) && input.ctx.model !== undefined;
 
@@ -469,7 +503,7 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 					sanitization,
 					sanitizerModel,
 					sanitizationFallback,
-					sanitizedPrompt: redactSensitivePatterns(sanitizedPayload),
+					sanitizedPrompt: redact(sanitizedPayload),
 					durationMs: Date.now() - startTime,
 					aborted: true,
 				};
@@ -478,8 +512,8 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 		}
 	}
 
-	// Safety net: always apply deterministic redaction before leaving this process
-	sanitizedPayload = redactSensitivePatterns(sanitizedPayload);
+	// Safety net: always redact secrets (and paths/LAN IPs in strict isolated mode)
+	sanitizedPayload = redact(sanitizedPayload);
 
 	if (input.signal?.aborted) {
 		return {
@@ -497,7 +531,8 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 
 	input.onStage?.("solve", sanitizedPayload, sanitization);
 
-	const sandboxDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-cloud-solver-"));
+	const sandboxDir = isolated ? await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-cloud-solver-")) : undefined;
+	const workDir = sandboxDir ?? input.ctx.cwd;
 	try {
 		const args: string[] = [
 			"--mode",
@@ -507,12 +542,15 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 			"--model",
 			input.target.model,
 			"--no-session",
-			"--no-tools",
 			"--no-context-files",
 			"--no-skills",
 			"--no-prompt-templates",
-			"--no-mcp",
 		];
+		if (isolated) {
+			args.push("--no-tools", "--no-mcp");
+		} else if (input.toolsFilter?.trim()) {
+			args.push("--tools", input.toolsFilter.trim());
+		}
 		if (input.thinkingFlag) args.push("--thinking", input.thinkingFlag);
 		args.push("--system-prompt", input.systemPrompt);
 		const cliPrompt = sanitizedPayload.startsWith("@")
@@ -520,7 +558,7 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 			: sanitizedPayload;
 		args.push("-p", "--", cliPrompt);
 
-		const outcome = await runCloudChild(args, sandboxDir, input.signal, DEFAULT_TIMEOUT_MS);
+		const outcome = await runCloudChild(args, workDir, input.signal, DEFAULT_TIMEOUT_MS);
 		const durationMs = Date.now() - startTime;
 		const stderr = outcome.stderr?.trim() || undefined;
 
@@ -624,10 +662,12 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 			aborted: false,
 		};
 	} finally {
-		try {
-			await fs.promises.rm(sandboxDir, { recursive: true, force: true });
-		} catch {
-			/* ignore */
+		if (sandboxDir) {
+			try {
+				await fs.promises.rm(sandboxDir, { recursive: true, force: true });
+			} catch {
+				/* ignore */
+			}
 		}
 	}
 }
@@ -940,16 +980,17 @@ export default function (pi: ExtensionAPI) {
 		name: "cloud_subagent",
 		label: "Cloud Subagent",
 		description: [
-			"Delegate one small, self-contained technical subtask (`task`) or a list of independent subtasks (`tasks`) to fresh, ephemeral, isolated cloud sessions.",
-			"Each subtask runs in its OWN clean zero-context session with no tools, no file access, and no parent conversation or project purpose.",
-			"Use when splitting work into small isolated pieces for the cloud model; never include project identity, real file paths, secrets, or credentials.",
+			"Delegate one small, self-contained technical subtask (`task`) or a list of independent subtasks (`tasks`) to fresh, ephemeral cloud sessions.",
+			"Each subtask runs in its OWN clean session with NO parent conversation history (`--no-session`) and NO `AGENTS.md`/`CLAUDE.md` (`--no-context-files`), while keeping built-in tools and MCP servers (e.g. Unreal Engine MCP) enabled by default.",
+			"Pass `isolated: true` if you want a strict `--no-tools --no-mcp` empty temp sandbox. Pass `tools` to restrict tool/MCP access.",
 		].join(" "),
 		promptSnippet:
-			"Delegate small abstracted subtask(s) to fresh isolated cloud session(s) without sharing parent context or project purpose.",
+			"Delegate small subtask(s) to fresh cloud session(s) with tools/MCP enabled (no parent history or context files).",
 		promptGuidelines: [
 			"Use cloud_subagent to hand off small, self-contained subtasks — either a single `task` or multiple independent items in `tasks`.",
-			"Every subtask runs in a brand-new ephemeral session with zero access to the main context, project purpose, or files.",
-			"Strip all project names, product goals, real file paths, secrets, and credentials before calling; verify and integrate the returned outputs yourself.",
+			"By default, tools and MCP servers (such as Unreal Engine MCP) are available in the child session, while parent history (`--no-session`) and `AGENTS.md`/`CLAUDE.md` (`--no-context-files`) are excluded.",
+			"Pass `isolated: true` for strict zero-tool/zero-MCP sandboxing, or `tools` to filter allowed tools/MCP patterns.",
+			"Give only the scoped subtask without unrelated conversation context or overall project purpose; never include API keys or secrets.",
 		],
 		parameters: CloudSubagentParams,
 
@@ -1010,6 +1051,9 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
+			const isolated = params.isolated === true;
+			const shouldSanitize = params.sanitize !== undefined ? params.sanitize : isolated;
+			const toolsFilter = params.tools?.trim() || undefined;
 			const taskDetails: CloudSubagentTaskDetail[] = [];
 			const sections: string[] = [];
 			let completedCount = 0;
@@ -1039,10 +1083,12 @@ export default function (pi: ExtensionAPI) {
 						problem: item.task,
 						codeContext: item.codeContext,
 						expectedOutput: item.expectedOutput,
-						systemPrompt: CLOUD_SUBAGENT_SYSTEM_PROMPT,
+						systemPrompt: isolated ? CLOUD_SUBAGENT_ISOLATED_SYSTEM_PROMPT : CLOUD_SUBAGENT_SYSTEM_PROMPT,
 						target,
 						thinkingFlag,
-						sanitize: params.sanitize !== false,
+						sanitize: shouldSanitize,
+						isolated,
+						toolsFilter,
 						ctx,
 						signal,
 						labelPrefix: `Bulut subagent (${item.label})`,
@@ -1050,7 +1096,9 @@ export default function (pi: ExtensionAPI) {
 							const msg =
 								stage === "sanitize"
 									? `${idxLabel} · Aktif yerel model ile anonimleştiriliyor…`
-									: `${idxLabel} · Yeni izole bulut oturumunda çalışıyor (${target.provider}/${target.model})…`;
+									: isolated
+										? `${idxLabel} · Yeni tam izole bulut oturumunda çalışıyor (${target.provider}/${target.model})…`
+										: `${idxLabel} · Yeni bulut oturumunda çalışıyor — araç/MCP açık (${target.provider}/${target.model})…`;
 							onUpdate?.({
 								content: [{ type: "text", text: msg }],
 								details: {
@@ -1141,6 +1189,8 @@ export default function (pi: ExtensionAPI) {
 			let text =
 				theme.fg("toolTitle", theme.bold(`cloud-subagent (${count}) `)) +
 				theme.fg("accent", `${target.provider}/${target.model}`);
+			if (args.isolated) text += theme.fg("muted", " [isolated]");
+			else text += theme.fg("muted", " [tools+mcp]");
 			if (args.sanitize === false) text += theme.fg("muted", " [raw]");
 			if (preview) text += `\n  ${theme.fg("dim", preview)}`;
 			return new Text(text, 0, 0);
@@ -1248,14 +1298,15 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const prompt = [
-				"Aşağıdaki işi küçük, bağımsız ve kendi kendine yeterli teknik alt görevlere böl ve `cloud_subagent` aracıyla ayrı, temiz izole bulut oturumlarında yaptır:",
+				"Aşağıdaki işi küçük, bağımsız ve kendi kendine yeterli teknik alt görevlere böl ve `cloud_subagent` aracıyla ayrı, temiz bulut oturumlarında yaptır:",
 				`"${remaining}"`,
 				"",
 				"Kurallar:",
-				"- Ana konuşma bağlamını, projenin amacını/kimliğini, gerçek dosya yollarını, şirket/ürün/değişken/fonksiyon isimlerini ve sırları ASLA gönderme.",
+				"- Ana konuşma bağlamını, projenin genel amacını, sırları ve API anahtarlarını ASLA gönderme.",
+				"- `cloud_subagent` oturumlarında araçlar ve MCP sunucuları (örn. Unreal Engine MCP, dosya/bash) varsayılan olarak açıktır; gerekiyorsa `tools` ile filtrele veya tam izolasyon için `isolated: true` ver.",
 				"- Tek bir küçük görevse `task`, birden fazla bağımsız parçaysa `tasks` dizisini kullan.",
 				"- Her görev için gerekirse `expected_output` ile net çıktı formatı belirt.",
-				"- `cloud_subagent` sonuçları döndüğünde doğrula ve gerçek projeye kendin entegre et.",
+				"- `cloud_subagent` sonuçları döndüğünde doğrula ve gerekirse gerçek projeye kendin entegre et.",
 				...(cloudModel ? [`- cloud_model: "${cloudModel}"`] : []),
 				...(raw ? ["- sanitize: false"] : []),
 			].join("\n");

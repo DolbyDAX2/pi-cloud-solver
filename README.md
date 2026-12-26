@@ -11,8 +11,10 @@ Lets an on-device (local) orchestrator model delegate hard algorithmic problems 
   - Sanitizes `technical_problem` and optional `code_context` using the **active** local model (zero VRAM swap) plus deterministic regex redaction for API keys, POSIX/Windows home paths, and private LAN IPs.
   - Spawns a fresh isolated `pi` child process in an empty temporary sandbox (`--no-tools --no-session --no-context-files --no-skills --no-prompt-templates --no-mcp`).
 - **`cloud_subagent` tool**:
-  - Delegates a single small subtask (`task`) or multiple independent subtasks (`tasks`, max 8) into **fresh, separate, ephemeral cloud sessions** — no persistent `session_id`, zero cross-task or parent-context leakage.
-  - Supports optional `code_context` and `expected_output` per subtask, with the exact same local sanitization + deterministic redaction safety net.
+  - Delegates a single small subtask (`task`) or multiple independent subtasks (`tasks`, max 8) into **fresh, separate, ephemeral cloud sessions** — no persistent `session_id`, no parent history (`--no-session`), no `AGENTS.md`/`CLAUDE.md` (`--no-context-files`), no skills/templates.
+  - **Tools & MCP enabled by default** (e.g. Unreal Engine MCP, `read`, `edit`, `write`, `bash`) in the active project `cwd`. Use optional `tools` to filter allowed tools/MCP patterns (e.g. `read,edit,mcp__unreal__*`).
+  - Secrets/API keys are always redacted; real file/symbol/actor names are preserved by default so tool & MCP calls work reliably. Pass `isolated: true` to switch to a strict `--no-tools --no-mcp` empty temp sandbox with full anonymization.
+  - Supports optional `code_context` and `expected_output` per subtask.
 - **Commands**:
   - `/cloud [--model <m>] [--raw] <problem>`: Abstract a problem and send it to `ask_cloud_solver`.
   - `/cloud-task [--model <m>] [--raw] <task>`: Split a task into small isolated subtasks and delegate via `cloud_subagent`.
