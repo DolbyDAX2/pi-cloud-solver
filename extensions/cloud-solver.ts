@@ -1,20 +1,23 @@
 /**
  * Cloud Solver Extension — Reverse Subagent / Isolated Cloud Solver
  *
- * Lets an on-device (local) orchestrator model delegate a hard, abstracted
- * technical problem to an isolated cloud subprocess — without ever shipping
- * project identity, real file paths, source code, secrets, or environment
- * details to that cloud provider.
+ * Lets an on-device (local) orchestrator model delegate either a hard
+ * abstracted technical problem (`ask_cloud_solver`) or small, self-contained
+ * subtasks (`cloud_subagent`) to fresh, ephemeral, isolated cloud subprocesses —
+ * without ever sharing the main conversation context, project purpose/identity,
+ * real file paths, source code, secrets, or environment details.
  *
  * Design:
  * - `before_agent_start` injects an orchestration rule into the system prompt
  *   for local models (VRAM-friendly: no model switching, ever).
- * - `ask_cloud_solver` sanitizes the problem with the *active* local model
- *   (never a second model) and only then sends it to a spawned `pi` child
- *   process running in an empty temp sandbox with `--no-tools`, no session,
- *   no context files, no skills, no prompt templates, no MCP, no extensions
- *   recursion (PI_CLOUD_SOLVER_CHILD=1).
- * - `/cloud <problem>` dispatches the same flow from the command line.
+ * - `ask_cloud_solver` sanitizes a single technical problem with the *active*
+ *   local model (never a second model) and runs it in a fresh empty temp
+ *   sandbox (`--no-session --no-tools --no-context-files --no-skills
+ *   --no-prompt-templates --no-mcp`, `PI_CLOUD_SOLVER_CHILD=1`).
+ * - `cloud_subagent` delegates one or more independent small subtasks, each in
+ *   its OWN fresh isolated cloud session, returning clean ready-to-integrate
+ *   outputs without leaking the parent context or project purpose.
+ * - `/cloud <problem>` and `/cloud-task <task>` dispatch both flows manually.
  */
 
 import { spawn } from "node:child_process";
@@ -37,7 +40,7 @@ import { Type, type Static } from "typebox";
 // ─── Configuration ───────────────────────────────────────────────────────
 
 const DEFAULT_CLOUD_PROVIDER = process.env.PI_CLOUD_SOLVER_PROVIDER?.trim() || "antigravity";
-const DEFAULT_CLOUD_MODEL = process.env.PI_CLOUD_SOLVER_MODEL?.trim() || "gemini-4-hydrogen";
+const DEFAULT_CLOUD_MODEL = process.env.PI_CLOUD_SOLVER_MODEL?.trim() || "gemini-helium";
 const DEFAULT_CLOUD_THINKING = process.env.PI_CLOUD_SOLVER_THINKING?.trim() || "high";
 const DEFAULT_TIMEOUT_MS = Number(process.env.PI_CLOUD_SOLVER_TIMEOUT_MS) || 300_000;
 
@@ -60,6 +63,8 @@ function resolveCloudTarget(override?: string): { provider: string; model: strin
 	return { provider: DEFAULT_CLOUD_PROVIDER, model: trimmed || DEFAULT_CLOUD_MODEL };
 }
 
+// ─── Tool Schemas ────────────────────────────────────────────────────────
+
 const CloudSolverParams = Type.Object({
 	technical_problem: Type.String({
 		description: "Proje bağlamından soyutlanmış, jenerik teknik veya algoritmik problem tanımı.",
@@ -78,25 +83,92 @@ const CloudSolverParams = Type.Object({
 	cloud_model: Type.Optional(
 		Type.String({
 			description:
-				"Opsiyonel bulut model override (örn. gemini-4-hydrogen, gemini-4-neon, claude-opus-5-5, claude-sonnet-5-5 veya provider/model).",
+				"Opsiyonel bulut model override (örn. gemini-helium, gemini-4-neon, claude-opus-5-5, claude-sonnet-5-5 veya provider/model).",
 		}),
 	),
 });
 type SolverParams = Static<typeof CloudSolverParams>;
 
+const SubagentTaskItem = Type.Object({
+	label: Type.Optional(
+		Type.String({
+			description: "Alt görevin kısa, jenerik etiketi (örn. parser, validator, test).",
+		}),
+	),
+	task: Type.String({
+		description:
+			"Ana bağlamdan ve projenin amacından tamamen soyutlanmış, kendi kendine yeterli küçük teknik görev.",
+	}),
+	code_context: Type.Optional(
+		Type.String({
+			description: "Opsiyonel, izole ve anonimleştirilmiş kod parçası veya tip/arayüz tanımı.",
+		}),
+	),
+	expected_output: Type.Optional(
+		Type.String({
+			description: "Opsiyonel beklenen çıktı formatı (örn. 'Sadece TypeScript fonksiyonu döndür').",
+		}),
+	),
+});
+
+const CloudSubagentParams = Type.Object({
+	task: Type.Optional(
+		Type.String({
+			description:
+				"Tekli mod: Ana bağlamdan ve proje amacından soyutlanmış, kendi kendine yeterli küçük teknik görev.",
+		}),
+	),
+	code_context: Type.Optional(
+		Type.String({
+			description: "Tekli mod: Opsiyonel, izole ve anonimleştirilmiş kod/arayüz bağlamı.",
+		}),
+	),
+	expected_output: Type.Optional(
+		Type.String({
+			description: "Tekli mod: Opsiyonel beklenen çıktı formatı (örn. 'Sadece fonksiyon gövdesi').",
+		}),
+	),
+	tasks: Type.Optional(
+		Type.Array(SubagentTaskItem, {
+			description:
+				"Çoklu mod: Her biri kendi temiz, ayrı izole bulut oturumunda sırayla çalıştırılacak bağımsız küçük görevler listesi.",
+			minItems: 1,
+			maxItems: 8,
+		}),
+	),
+	sanitize: Type.Optional(
+		Type.Boolean({
+			description:
+				"Varsayılan true. Yerel model aktifken buluta göndermeden önce aktif yerel model ile her görevi ayrı ayrı anonimleştirip arındırır (VRAM swap yapmaz).",
+		}),
+	),
+	cloud_model: Type.Optional(
+		Type.String({
+			description:
+				"Opsiyonel bulut model override (örn. gemini-helium, gemini-4-neon, claude-opus-5-5, claude-sonnet-5-5 veya provider/model).",
+		}),
+	),
+});
+type SubagentParams = Static<typeof CloudSubagentParams>;
+
 // ─── Prompts ─────────────────────────────────────────────────────────────
 
-const ORCHESTRATOR_RULE = `## Reverse Subagent — İzole Bulut Çözücü
+const ORCHESTRATOR_RULE = `## Reverse Subagent — İzole Bulut Çözücü ve Alt Görev Devri
 
-Ana oturumda orkestratör olarak kal. Karmaşık veya derine inemediğin teknik problemleri küçük, bağımsız teknik alt parçalara böl. Çözemediğin düğüm noktasını projenin genel bağlamından, gerçek dosya yollarından, şirket/ürün/değişken/fonksiyon isimlerinden ve asıl iş amacından tamamen soyutlayarak saf, jenerik bir algoritma veya mühendislik problemine dönüştür ve \`ask_cloud_solver\` aracına gönder. Bulut çözücüye kesinlikle proje kimliği, gerçek dosya yolları, sırlar, API anahtarları veya hassas ortam bilgisi gönderme. \`ask_cloud_solver\` aracından dönen çözümü doğrula ve projenin gerçek kod tabanına/bağlamına kendin entegre et.`;
+Ana oturumda orkestratör olarak kal. Karmaşık veya çözemediğin işleri küçük, bağımsız teknik alt parçalara böl:
+- Tek bir zor algoritma/mühendislik düğüm noktası için \`ask_cloud_solver\` aracını kullan.
+- Bölünmüş küçük, kendi kendine yeterli görevleri (tekli veya \`tasks\` dizisiyle) ayrı, temiz ve araçsız bir bulut oturumunda yaptırmak için \`cloud_subagent\` aracını kullan (her görev kendi sıfır-bağlamlı oturumunda çalışır).
 
-const SANITIZER_SYSTEM_PROMPT = `You are a data-anonymization engine for technical problem statements. You receive a technical problem (and an optional code context) that may contain real file paths, project/product/company names, domain-specific class/variable/function/field names, URLs, hosts, IPs, and secrets.
+Gizlilik kuralı: Buluta giden her çağrıda ana konuşma bağlamını, projenin amacını/kimliğini, gerçek dosya yollarını, şirket/ürün/değişken/fonksiyon isimlerini, sırları ve API anahtarlarını tamamen çıkar; yalnızca saf, jenerik teknik görevi gönder. Dönen çözümleri doğrula ve gerçek projeye kendin entegre et.`;
 
-Rewrite the input as a completely anonymized, generic algorithmic/engineering problem:
+const SANITIZER_SYSTEM_PROMPT = `You are a data-anonymization engine for technical problem statements and isolated subtask specifications. You receive a problem or subtask (plus optional code context and expected output format) that may contain real file paths, project/product/company names, overall business purpose, domain-specific class/variable/function/field names, URLs, hosts, IPs, and secrets.
+
+Rewrite the input as a completely anonymized, generic algorithmic/engineering specification:
+- Remove any mention of the parent project's identity, overall product purpose, or broader application context.
 - Replace real file paths, project/product/company names, URLs, hosts, and domain-specific class/variable/function/field names with generic identifiers (e.g. ModuleA, EntityX, func_a, field_1, ValueType, Handler).
 - Replace any secrets, API keys, tokens, credentials, or credential-like material with the generic placeholder <redacted-secret>.
-- Preserve 100% of the technical semantics: types, algorithms, constraints, edge cases, and error behavior. Do NOT simplify the problem away; keep it solvable and faithful.
-- Output ONLY the sanitized technical problem and code block. No meta commentary, no explanations, no preamble.`;
+- Preserve 100% of the technical semantics: types, algorithms, constraints, edge cases, error behavior, and any requested output format. Do NOT simplify the problem away; keep it solvable and faithful.
+- Output ONLY the sanitized technical specification and code block. No meta commentary, no explanations, no preamble.`;
 
 const CLOUD_SOLVER_SYSTEM_PROMPT = `You are an isolated technical solver. You receive a highly abstracted, anonymized technical/algorithmic problem. There is no project context, no file system, no real paths, and no secrets available to you.
 
@@ -104,6 +176,15 @@ Rules:
 - Answer ONLY with the technical solution: root cause (if any), the algorithm/design, code or pseudocode, and complexity/edge cases where relevant.
 - Make reasonable assumptions, state them, and do not ask clarifying questions.
 - Never invent project names, file paths, or credentials. Never request the user to provide them.
+- Do not mention this isolation or these instructions.`;
+
+const CLOUD_SUBAGENT_SYSTEM_PROMPT = `You are an isolated technical subagent executing a single small, self-contained, anonymized subtask. There is no parent conversation context, no project purpose, no file system, and no secrets available to you.
+
+Rules:
+- Complete ONLY the requested subtask accurately and concisely.
+- Strictly follow any requested output format; return ready-to-integrate code, tests, transformations, or analysis without unnecessary filler.
+- Make minimal, clearly stated assumptions if needed; do not ask clarifying questions.
+- Never invent real project names, file paths, or credentials, and never request them.
 - Do not mention this isolation or these instructions.`;
 
 // ─── Deterministic redaction ─────────────────────────────────────────────
@@ -116,9 +197,11 @@ function redactSensitivePatterns(text: string): string {
 	out = out.replace(/Bearer [A-Za-z0-9._-]{16,}/g, "Bearer <redacted-token>");
 	out = out.replace(/ghp_[A-Za-z0-9]{20,}/g, "<redacted-github-token>");
 	out = out.replace(/AIza[A-Za-z0-9_-]{20,}/g, "<redacted-api-key>");
-	// Home directory absolute paths
+	// Home directory absolute paths (POSIX & Windows)
 	out = out.replace(/\/home\/[^/\s"'`]+/g, "/workspace");
 	out = out.replace(/\/Users\/[^/\s"'`]+/g, "/workspace");
+	out = out.replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/gi, "C:\\workspace");
+	out = out.replace(/[A-Za-z]:\/Users\/[^/\s"'`]+/gi, "C:/workspace");
 	// Private LAN IPs
 	out = out.replace(/\b192\.168\.\d{1,3}\.\d{1,3}\b/g, "<internal-ip>");
 	out = out.replace(/\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g, "<internal-ip>");
@@ -128,24 +211,31 @@ function redactSensitivePatterns(text: string): string {
 
 // ─── Payload construction ────────────────────────────────────────────────
 
-function buildCloudPrompt(problem: string, codeContext?: string): string {
+function buildPromptBody(problem: string, codeContext?: string, expectedOutput?: string): string {
 	const parts = [problem.trim()];
 	const code = codeContext?.trim();
 	if (code) {
 		parts.push(`## Code context\n\n${code}`);
 	}
+	const expected = expectedOutput?.trim();
+	if (expected) {
+		parts.push(`## Expected output\n\n${expected}`);
+	}
 	return parts.join("\n\n");
 }
 
-function buildSanitizerUserMessage(problem: string, codeContext?: string): string {
+function buildSanitizerUserMessage(problem: string, codeContext?: string, expectedOutput?: string): string {
 	const lines = [
-		"Here is the problem (plus an optional code context). Rewrite it as a fully anonymized, generic technical problem and code block. Output ONLY the sanitized content — no preamble, no commentary.",
+		"Here is the isolated technical specification (plus optional code context and expected output format). Rewrite it as a fully anonymized, generic technical specification and code block with zero project context or purpose. Output ONLY the sanitized content — no preamble, no commentary.",
 		"",
-		"Problem:",
+		"Specification:",
 		problem,
 	];
 	if (codeContext?.trim()) {
 		lines.push("", "Code context:", codeContext.trim());
+	}
+	if (expectedOutput?.trim()) {
+		lines.push("", "Expected output:", expectedOutput.trim());
 	}
 	return lines.join("\n");
 }
@@ -153,6 +243,7 @@ function buildSanitizerUserMessage(problem: string, codeContext?: string): strin
 async function sanitizeWithActiveLocalModel(
 	problem: string,
 	codeContext: string | undefined,
+	expectedOutput: string | undefined,
 	ctx: ExtensionContext,
 	signal: AbortSignal | undefined,
 ): Promise<string> {
@@ -162,7 +253,13 @@ async function sanitizeWithActiveLocalModel(
 		model,
 		{
 			systemPrompt: SANITIZER_SYSTEM_PROMPT,
-			messages: [{ role: "user", content: buildSanitizerUserMessage(problem, codeContext), timestamp: Date.now() }],
+			messages: [
+				{
+					role: "user",
+					content: buildSanitizerUserMessage(problem, codeContext, expectedOutput),
+					timestamp: Date.now(),
+				},
+			],
 		},
 		{ signal, cacheRetention: "none", sessionId: uuidv7() },
 	);
@@ -174,20 +271,17 @@ async function sanitizeWithActiveLocalModel(
 	if (response.stopReason === "error") {
 		throw new Error(response.errorMessage || "Local sanitizer returned an error");
 	}
-	const text = response.content
+	return response.content
 		.filter((b) => b.type === "text")
 		.map((b) => b.text)
 		.join("\n")
 		.trim();
-	return text;
 }
 
 // ─── Pi invocation (adapted from the subagent extension) ─────────────────
 
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const currentScript = process.argv[1];
-	// Bun-compiled binaries report their embedded entry as argv[1]: "/$bunfs/root/..." on
-	// POSIX and "B:/~BUN/root/..." on Windows. fs.existsSync() resolves these inside Bun.
 	const isBunVirtualScript =
 		currentScript !== undefined &&
 		(currentScript.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(currentScript));
@@ -311,6 +405,233 @@ function runCloudChild(
 	});
 }
 
+// ─── Shared isolated cloud call runner ───────────────────────────────────
+
+interface IsolatedCallInput {
+	problem: string;
+	codeContext?: string;
+	expectedOutput?: string;
+	systemPrompt: string;
+	target: { provider: string; model: string };
+	thinkingFlag?: string;
+	sanitize: boolean;
+	ctx: ExtensionContext;
+	signal?: AbortSignal;
+	onStage?: (stage: "sanitize" | "solve", sanitizedPrompt?: string, sanitization?: "llm" | "rules") => void;
+	labelPrefix: string;
+}
+
+interface IsolatedCallResult {
+	ok: boolean;
+	output: string;
+	error?: string;
+	stderr?: string;
+	sanitization: "llm" | "rules";
+	sanitizerModel?: string;
+	sanitizationFallback?: string;
+	sanitizedPrompt: string;
+	durationMs: number;
+	aborted: boolean;
+}
+
+async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<IsolatedCallResult> {
+	const startTime = Date.now();
+	let sanitization: "llm" | "rules" = "rules";
+	let sanitizerModel: string | undefined;
+	let sanitizationFallback: string | undefined;
+	let sanitizedPayload = buildPromptBody(input.problem, input.codeContext, input.expectedOutput);
+
+	const shouldSanitize = input.sanitize && isLocalModel(input.ctx.model) && input.ctx.model !== undefined;
+
+	if (shouldSanitize) {
+		input.onStage?.("sanitize", undefined, "llm");
+		try {
+			const sanitized = await sanitizeWithActiveLocalModel(
+				input.problem,
+				input.codeContext,
+				input.expectedOutput,
+				input.ctx,
+				input.signal,
+			);
+			if (sanitized.trim()) {
+				sanitizedPayload = sanitized.trim();
+				sanitization = "llm";
+				sanitizerModel = `${input.ctx.model!.provider}/${input.ctx.model!.id}`;
+			} else {
+				sanitizationFallback = "LLM arındırma boş döndü; kural tabanlı maskeleme kullanıldı.";
+			}
+		} catch (err) {
+			if (isAbortError(err, input.signal)) {
+				return {
+					ok: false,
+					output: "",
+					error: `${input.labelPrefix} iptal edildi.`,
+					sanitization,
+					sanitizerModel,
+					sanitizationFallback,
+					sanitizedPrompt: redactSensitivePatterns(sanitizedPayload),
+					durationMs: Date.now() - startTime,
+					aborted: true,
+				};
+			}
+			sanitizationFallback = `LLM arındırma başarısız (${errorMessage(err)}); kural tabanlı maskeleme kullanıldı.`;
+		}
+	}
+
+	// Safety net: always apply deterministic redaction before leaving this process
+	sanitizedPayload = redactSensitivePatterns(sanitizedPayload);
+
+	if (input.signal?.aborted) {
+		return {
+			ok: false,
+			output: "",
+			error: `${input.labelPrefix} iptal edildi.`,
+			sanitization,
+			sanitizerModel,
+			sanitizationFallback,
+			sanitizedPrompt: sanitizedPayload,
+			durationMs: Date.now() - startTime,
+			aborted: true,
+		};
+	}
+
+	input.onStage?.("solve", sanitizedPayload, sanitization);
+
+	const sandboxDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-cloud-solver-"));
+	try {
+		const args: string[] = [
+			"--mode",
+			"text",
+			"--provider",
+			input.target.provider,
+			"--model",
+			input.target.model,
+			"--no-session",
+			"--no-tools",
+			"--no-context-files",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-mcp",
+		];
+		if (input.thinkingFlag) args.push("--thinking", input.thinkingFlag);
+		args.push("--system-prompt", input.systemPrompt);
+		const cliPrompt = sanitizedPayload.startsWith("@")
+			? `Technical specification:\n\n${sanitizedPayload}`
+			: sanitizedPayload;
+		args.push("-p", "--", cliPrompt);
+
+		const outcome = await runCloudChild(args, sandboxDir, input.signal, DEFAULT_TIMEOUT_MS);
+		const durationMs = Date.now() - startTime;
+		const stderr = outcome.stderr?.trim() || undefined;
+
+		if (outcome.spawnError) {
+			return {
+				ok: false,
+				output: "",
+				error: `${input.labelPrefix} başlatılamadı: ${outcome.spawnError.message}`,
+				stderr,
+				sanitization,
+				sanitizerModel,
+				sanitizationFallback,
+				sanitizedPrompt: sanitizedPayload,
+				durationMs,
+				aborted: false,
+			};
+		}
+		if (outcome.aborted) {
+			return {
+				ok: false,
+				output: "",
+				error: `${input.labelPrefix} iptal edildi.`,
+				stderr,
+				sanitization,
+				sanitizerModel,
+				sanitizationFallback,
+				sanitizedPrompt: sanitizedPayload,
+				durationMs,
+				aborted: true,
+			};
+		}
+		if (outcome.timedOut) {
+			return {
+				ok: false,
+				output: "",
+				error: `${input.labelPrefix} zaman aşımına uğradı (${DEFAULT_TIMEOUT_MS}ms).`,
+				stderr,
+				sanitization,
+				sanitizerModel,
+				sanitizationFallback,
+				sanitizedPrompt: sanitizedPayload,
+				durationMs,
+				aborted: false,
+			};
+		}
+		if (outcome.signal) {
+			return {
+				ok: false,
+				output: "",
+				error: `${input.labelPrefix} sinyal ${outcome.signal} ile sonlandırıldı.`,
+				stderr,
+				sanitization,
+				sanitizerModel,
+				sanitizationFallback,
+				sanitizedPrompt: sanitizedPayload,
+				durationMs,
+				aborted: false,
+			};
+		}
+		if (outcome.code !== 0) {
+			const tail = stderr ? `\n\n${stderr.slice(0, 2000)}` : "";
+			return {
+				ok: false,
+				output: "",
+				error: `${input.labelPrefix} hata kodu ${outcome.code} ile çıktı.${tail}`,
+				stderr,
+				sanitization,
+				sanitizerModel,
+				sanitizationFallback,
+				sanitizedPrompt: sanitizedPayload,
+				durationMs,
+				aborted: false,
+			};
+		}
+
+		const output = (outcome.stdout ?? "").trim();
+		if (!output) {
+			return {
+				ok: false,
+				output: "",
+				error: `${input.labelPrefix} boş çıktı verdi.`,
+				stderr,
+				sanitization,
+				sanitizerModel,
+				sanitizationFallback,
+				sanitizedPrompt: sanitizedPayload,
+				durationMs,
+				aborted: false,
+			};
+		}
+
+		return {
+			ok: true,
+			output,
+			stderr,
+			sanitization,
+			sanitizerModel,
+			sanitizationFallback,
+			sanitizedPrompt: sanitizedPayload,
+			durationMs,
+			aborted: false,
+		};
+	} finally {
+		try {
+			await fs.promises.rm(sandboxDir, { recursive: true, force: true });
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────
 
 function formatDuration(ms: number): string {
@@ -336,6 +657,38 @@ function errorMessage(err: unknown): string {
 	return String(err);
 }
 
+function parseLeadingFlags(args: string): { cloudModel?: string; raw: boolean; remaining: string } {
+	let remaining = args.trim();
+	let cloudModel: string | undefined;
+	let raw = false;
+	for (;;) {
+		const modelMatch = /^--model\s+(\S+)\s*/.exec(remaining);
+		if (modelMatch) {
+			cloudModel = modelMatch[1];
+			remaining = remaining.slice(modelMatch[0].length).trim();
+			continue;
+		}
+		const rawMatch = /^--raw\s*/.exec(remaining);
+		if (rawMatch) {
+			raw = true;
+			remaining = remaining.slice(rawMatch[0].length).trim();
+			continue;
+		}
+		break;
+	}
+	return { cloudModel, raw, remaining };
+}
+
+function formatSanitizationLabel(
+	sanitization?: "llm" | "rules",
+	sanitizerModel?: string,
+	sanitizationFallback?: string,
+): string {
+	if (sanitization === "llm") return `arındırıldı (yerel: ${sanitizerModel ?? "?"})`;
+	if (sanitizationFallback) return "kural tabanlı maskeleme (yerel arındırma başarısız)";
+	return "kural tabanlı maskeleme";
+}
+
 interface CloudSolverDetails {
 	provider: string;
 	model: string;
@@ -351,14 +704,42 @@ interface CloudSolverDetails {
 	isError: boolean;
 }
 
+interface CloudSubagentTaskDetail {
+	label: string;
+	ok: boolean;
+	sanitization: "llm" | "rules";
+	sanitizerModel?: string;
+	sanitizationFallback?: string;
+	durationMs: number;
+	error?: string;
+	stderr?: string;
+	sanitizedPrompt?: string;
+}
+
+interface CloudSubagentDetails {
+	provider: string;
+	model: string;
+	thinking?: string;
+	totalTasks: number;
+	completedCount: number;
+	failedCount: number;
+	durationMs?: number;
+	tasks: CloudSubagentTaskDetail[];
+	fullOutput?: string;
+	error?: string;
+	isError: boolean;
+}
+
 // ─── Extension ───────────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-	// Recursion guard: the isolated cloud child must never inject the
-	// orchestrator prompt or register ask_cloud_solver.
+	// Recursion guard: isolated cloud children must never inject the
+	// orchestrator prompt or register cloud delegation tools.
 	if (process.env[CHILD_ENV_FLAG] === "1") return;
 
 	const targetFor = (override?: string) => resolveCloudTarget(override);
+	const currentThinkingFlag = () =>
+		DEFAULT_CLOUD_THINKING && DEFAULT_CLOUD_THINKING !== "off" ? DEFAULT_CLOUD_THINKING : undefined;
 
 	// ── Component 1: before_agent_start hook ──────────────────────────────
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -370,7 +751,7 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	});
 
-	// ── Component 3: ask_cloud_solver tool ─────────────────────────────────
+	// ── Component 2: ask_cloud_solver tool ────────────────────────────────
 	pi.registerTool({
 		name: "ask_cloud_solver",
 		label: "Cloud Solver",
@@ -381,8 +762,8 @@ export default function (pi: ExtensionAPI) {
 		].join(" "),
 		promptSnippet: "Send an abstracted technical problem to an isolated cloud model and return its solution.",
 		promptGuidelines: [
-			"Call ask_cloud_solver only with fully abstracted, generic technical problems (no project names, file paths, secrets, or credentials).",
-			"Never include real file paths, company/product/variable names, or credentials in the technical problem or code context.",
+			"Call ask_cloud_solver only with fully abstracted, generic technical problems (no project names, purpose, file paths, secrets, or credentials).",
+			"For delegating small, self-contained subtasks into fresh separate cloud sessions, prefer cloud_subagent.",
 			"Verify the returned solution against the real codebase before applying it; integrate it yourself.",
 		],
 		parameters: CloudSolverParams,
@@ -392,200 +773,101 @@ export default function (pi: ExtensionAPI) {
 			const technicalProblem = (params.technical_problem ?? "").trim();
 			const codeContext = params.code_context?.trim() || undefined;
 			const target = targetFor(params.cloud_model);
-			const thinking = DEFAULT_CLOUD_THINKING;
-			const thinkingFlag = thinking && thinking !== "off" ? thinking : undefined;
-
-			let sanitization: "llm" | "rules" = "rules";
-			let sanitizerModel: string | undefined;
-			let sanitizationFallbackNote: string | undefined;
-			let sanitizedPayload: string | undefined;
+			const thinkingFlag = currentThinkingFlag();
 
 			const makeError = (
 				text: string,
-				extra?: { durationMs?: number; stderr?: string },
+				extra?: Partial<CloudSolverDetails>,
 			): AgentToolResult<CloudSolverDetails> => ({
 				content: [{ type: "text", text }],
 				details: {
 					provider: target.provider,
 					model: target.model,
 					thinking: thinkingFlag,
-					sanitization,
-					sanitizerModel,
-					sanitizationFallback: sanitizationFallbackNote,
-					durationMs: extra?.durationMs ?? Date.now() - startTime,
+					sanitization: "rules",
+					durationMs: Date.now() - startTime,
 					error: text,
-					stderr: extra?.stderr,
-					sanitizedPrompt: sanitizedPayload,
 					isError: true,
+					...extra,
 				},
 				isError: true,
 			});
 
 			if (!technicalProblem) {
-				return makeError("technical_problem zorunludur ve boş olamaz. İzole, jenerik bir teknik problem tanımı gönderin.");
+				return makeError(
+					"technical_problem zorunludur ve boş olamaz. İzole, jenerik bir teknik problem tanımı gönderin.",
+				);
 			}
 
 			try {
-				// Stage 1: sanitize (active local model, if applicable)
-				const shouldSanitize =
-					params.sanitize !== false && isLocalModel(ctx.model) && ctx.model !== undefined;
+				const res = await executeIsolatedCloudCall({
+					problem: technicalProblem,
+					codeContext,
+					systemPrompt: CLOUD_SOLVER_SYSTEM_PROMPT,
+					target,
+					thinkingFlag,
+					sanitize: params.sanitize !== false,
+					ctx,
+					signal,
+					labelPrefix: "Bulut çözücü",
+					onStage(stage, sanitizedPrompt, sanitization) {
+						const msg =
+							stage === "sanitize"
+								? "1/2 · Aktif yerel model ile anonimleştiriliyor…"
+								: `2/2 · İzole bulut model ile çözülmeye başlandı (${target.provider}/${target.model})…`;
+						onUpdate?.({
+							content: [{ type: "text", text: msg }],
+							details: {
+								provider: target.provider,
+								model: target.model,
+								thinking: thinkingFlag,
+								sanitization: sanitization ?? "rules",
+								sanitizedPrompt,
+								durationMs: Date.now() - startTime,
+								isError: false,
+							},
+						});
+					},
+				});
 
-				if (shouldSanitize) {
-					onUpdate?.({
-						content: [{ type: "text", text: "1/2 · Aktif yerel model ile anonimleştiriliyor…" }],
-						details: {
-							provider: target.provider,
-							model: target.model,
-							thinking: thinkingFlag,
-							sanitization: "llm",
-							isError: false,
-						},
+				if (!res.ok) {
+					return makeError(res.error ?? "Bulut çözücü başarısız oldu.", {
+						sanitization: res.sanitization,
+						sanitizerModel: res.sanitizerModel,
+						sanitizationFallback: res.sanitizationFallback,
+						durationMs: res.durationMs,
+						stderr: res.stderr,
+						sanitizedPrompt: res.sanitizedPrompt,
 					});
-
-					try {
-						const sanitized = await sanitizeWithActiveLocalModel(technicalProblem, codeContext, ctx, signal);
-						if (sanitized.trim()) {
-							sanitizedPayload = sanitized.trim();
-							sanitization = "llm";
-							sanitizerModel = `${ctx.model!.provider}/${ctx.model!.id}`;
-						} else {
-							sanitizationFallbackNote =
-								"LLM arındırma boş döndü; kural tabanlı maskeleme kullanıldı.";
-							sanitizedPayload = buildCloudPrompt(technicalProblem, codeContext);
-							sanitization = "rules";
-						}
-					} catch (err) {
-						if (isAbortError(err, signal)) throw err; // abort → outer catch → error result
-						sanitizationFallbackNote = `LLM arındırma başarısız (${errorMessage(err)}); kural tabanlı maskeleme kullanıldı.`;
-						sanitizedPayload = buildCloudPrompt(technicalProblem, codeContext);
-						sanitization = "rules";
-					}
-				} else {
-					sanitizedPayload = buildCloudPrompt(technicalProblem, codeContext);
-					sanitization = "rules";
 				}
 
-				// Safety net: always redact before sending to the cloud
-				const rawPayload = sanitizedPayload ?? buildCloudPrompt(technicalProblem, codeContext);
-				sanitizedPayload = redactSensitivePatterns(rawPayload);
-
-				const details = (extra?: Partial<CloudSolverDetails>): CloudSolverDetails => ({
-					provider: target.provider,
-					model: target.model,
-					thinking: thinkingFlag,
-					sanitization,
-					sanitizerModel,
-					sanitizationFallback: sanitizationFallbackNote,
-					durationMs: Date.now() - startTime,
-					sanitizedPrompt: sanitizedPayload,
-					isError: false,
-					...extra,
-				});
-
-				// Stage 2: solve with the isolated cloud model
-				onUpdate?.({
-					content: [
-						{
-							type: "text",
-							text: `2/2 · İzole bulut model ile çözülmeye başlandı (${target.provider}/${target.model})…`,
-						},
-					],
-					details: details(),
-				});
-
-				const sandboxDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-cloud-solver-"));
-				try {
-					const args: string[] = [
-						"--mode", "text",
-						"--provider", target.provider,
-						"--model", target.model,
-						"--no-session",
-						"--no-tools",
-						"--no-context-files",
-						"--no-skills",
-						"--no-prompt-templates",
-						"--no-mcp",
-					];
-					if (thinkingFlag) args.push("--thinking", thinkingFlag);
-					args.push("--system-prompt", CLOUD_SOLVER_SYSTEM_PROMPT);
-					const cliPrompt = sanitizedPayload.startsWith("@")
-						? `Technical problem:\n\n${sanitizedPayload}`
-						: sanitizedPayload;
-					args.push("-p", "--", cliPrompt);
-
-					const outcome = await runCloudChild(args, sandboxDir, signal, DEFAULT_TIMEOUT_MS);
-
-					const durationMs = Date.now() - startTime;
-					const stderr = outcome.stderr?.trim() || undefined;
-
-					if (outcome.spawnError) {
-						return makeError(
-							`Bulut çözücü başlatılamadı: ${outcome.spawnError.message}`,
-							{ durationMs, stderr },
-						);
-					}
-					if (outcome.aborted) {
-						return makeError("Bulut çözücü iptal edildi.", {
-							durationMs,
-							stderr,
-						});
-					}
-					if (outcome.timedOut) {
-						return makeError(`Bulut çözücü zaman aşımına uğradı (${DEFAULT_TIMEOUT_MS}ms).`, {
-							durationMs,
-							stderr,
-						});
-					}
-					if (outcome.signal) {
-						return makeError(`Bulut çözücü sinyal ${outcome.signal} ile sonlandırıldı.`, {
-							durationMs,
-							stderr,
-						});
-					}
-					if (outcome.code !== 0) {
-						const tail = stderr ? `\n\n${stderr.slice(0, 2000)}` : "";
-						return makeError(`Bulut çözücü hata kodu ${outcome.code} ile çıktı.${tail}`, {
-							durationMs,
-							stderr,
-						});
-					}
-
-					const output = (outcome.stdout ?? "").trim();
-					if (!output) {
-						return makeError("Bulut çözücü boş çıktı verdi.", {
-							durationMs,
-							stderr,
-						});
-					}
-
-					const trunc = truncateHead(output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
-					let finalOutput = trunc.content;
-					if (trunc.truncated) {
-						finalOutput += `\n\n[Output truncated: ${trunc.totalBytes - trunc.outputBytes} bytes omitted. Full output preserved in tool details.]`;
-					}
-
-					return {
-						content: [{ type: "text", text: finalOutput }],
-						details: details({
-							durationMs,
-							stderr,
-							fullOutput: trunc.truncated ? output : undefined,
-						}),
-					};
-				} finally {
-					try {
-						await fs.promises.rm(sandboxDir, { recursive: true, force: true });
-					} catch {
-						/* ignore */
-					}
+				const trunc = truncateHead(res.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
+				let finalOutput = trunc.content;
+				if (trunc.truncated) {
+					finalOutput += `\n\n[Output truncated: ${trunc.totalBytes - trunc.outputBytes} bytes omitted. Full output preserved in tool details.]`;
 				}
 
+				return {
+					content: [{ type: "text", text: finalOutput }],
+					details: {
+						provider: target.provider,
+						model: target.model,
+						thinking: thinkingFlag,
+						sanitization: res.sanitization,
+						sanitizerModel: res.sanitizerModel,
+						sanitizationFallback: res.sanitizationFallback,
+						durationMs: res.durationMs,
+						stderr: res.stderr,
+						sanitizedPrompt: res.sanitizedPrompt,
+						fullOutput: trunc.truncated ? res.output : undefined,
+						isError: false,
+					},
+				};
 			} catch (err) {
 				const isAbort = isAbortError(err, signal);
 				const msg = isAbort ? "Bulut çözücü iptal edildi." : `Beklenmeyen hata: ${errorMessage(err)}`;
 				return makeError(msg, { durationMs: Date.now() - startTime });
 			}
-
 		},
 
 		renderCall(args: SolverParams, theme, _context) {
@@ -605,15 +887,12 @@ export default function (pi: ExtensionAPI) {
 			const details = result.details as CloudSolverDetails | undefined;
 			const isError = result.isError === true || details?.isError === true;
 			const mdTheme = getMarkdownTheme();
-
-			const statusText = details?.sanitization === "llm"
-				? `arındırıldı (yerel: ${details.sanitizerModel ?? "?"})`
-				: details?.sanitizationFallback
-					? `kural tabanlı maskeleme (yerel arındırma başarısız)`
-					: "kural tabanlı maskeleme";
-
+			const statusText = formatSanitizationLabel(
+				details?.sanitization,
+				details?.sanitizerModel,
+				details?.sanitizationFallback,
+			);
 			const header = `${isError ? theme.fg("error", "✗") : theme.fg("success", "✓")} ${theme.fg("toolTitle", theme.bold("Cloud Solver"))} ${theme.fg("accent", `${details?.provider ?? "?"}/${details?.model ?? "?"}`)}`;
-
 			const content = result.content[0];
 			const text = content?.type === "text" ? content.text : "(no output)";
 
@@ -625,7 +904,9 @@ export default function (pi: ExtensionAPI) {
 					container.addChild(new Text(theme.fg("muted", `Süre: ${formatDuration(details.durationMs)}`), 0, 0));
 				}
 				if (details?.error) container.addChild(new Text(theme.fg("error", `Hata: ${details.error}`), 0, 0));
-				if (details?.stderr?.trim()) container.addChild(new Text(theme.fg("error", `stderr: ${details.stderr.trim()}`), 0, 0));
+				if (details?.stderr?.trim()) {
+					container.addChild(new Text(theme.fg("error", `stderr: ${details.stderr.trim()}`), 0, 0));
+				}
 				container.addChild(new Spacer(1));
 				container.addChild(new Text(theme.fg("muted", "─── Çözüm ───"), 0, 0));
 				if (text.trim()) container.addChild(new Markdown(text.trim(), 0, 0, mdTheme));
@@ -654,30 +935,279 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// ── Component 4: /cloud command ───────────────────────────────────────
+	// ── Component 3: cloud_subagent tool ──────────────────────────────────
+	pi.registerTool({
+		name: "cloud_subagent",
+		label: "Cloud Subagent",
+		description: [
+			"Delegate one small, self-contained technical subtask (`task`) or a list of independent subtasks (`tasks`) to fresh, ephemeral, isolated cloud sessions.",
+			"Each subtask runs in its OWN clean zero-context session with no tools, no file access, and no parent conversation or project purpose.",
+			"Use when splitting work into small isolated pieces for the cloud model; never include project identity, real file paths, secrets, or credentials.",
+		].join(" "),
+		promptSnippet:
+			"Delegate small abstracted subtask(s) to fresh isolated cloud session(s) without sharing parent context or project purpose.",
+		promptGuidelines: [
+			"Use cloud_subagent to hand off small, self-contained subtasks — either a single `task` or multiple independent items in `tasks`.",
+			"Every subtask runs in a brand-new ephemeral session with zero access to the main context, project purpose, or files.",
+			"Strip all project names, product goals, real file paths, secrets, and credentials before calling; verify and integrate the returned outputs yourself.",
+		],
+		parameters: CloudSubagentParams,
+
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const startTime = Date.now();
+			const target = targetFor(params.cloud_model);
+			const thinkingFlag = currentThinkingFlag();
+			const hasSingle = Boolean(params.task && params.task.trim());
+			const hasBatch = Array.isArray(params.tasks) && params.tasks.length > 0;
+
+			const makeError = (
+				text: string,
+				extra?: Partial<CloudSubagentDetails>,
+			): AgentToolResult<CloudSubagentDetails> => ({
+				content: [{ type: "text", text }],
+				details: {
+					provider: target.provider,
+					model: target.model,
+					thinking: thinkingFlag,
+					totalTasks: 0,
+					completedCount: 0,
+					failedCount: 0,
+					durationMs: Date.now() - startTime,
+					tasks: [],
+					error: text,
+					isError: true,
+					...extra,
+				},
+				isError: true,
+			});
+
+			if (hasSingle && hasBatch) {
+				return makeError("Yalnızca tekli (`task`) veya çoklu (`tasks`) moddan birini kullanın, ikisini birden göndermeyin.");
+			}
+			if (!hasSingle && !hasBatch) {
+				return makeError("`task` veya `tasks` alanlarından biri zorunludur ve boş olamaz.");
+			}
+
+			const items = hasBatch
+				? params.tasks!.map((item, idx) => ({
+						label: item.label?.trim() || `task-${idx + 1}`,
+						task: (item.task ?? "").trim(),
+						codeContext: item.code_context?.trim() || undefined,
+						expectedOutput: item.expected_output?.trim() || undefined,
+					}))
+				: [
+						{
+							label: "task-1",
+							task: params.task!.trim(),
+							codeContext: params.code_context?.trim() || undefined,
+							expectedOutput: params.expected_output?.trim() || undefined,
+						},
+					];
+
+			for (const item of items) {
+				if (!item.task) {
+					return makeError(`Boş alt görev bulundu (${item.label}). Her alt görevin kendi kendine yeterli bir açıklaması olmalıdır.`);
+				}
+			}
+
+			const taskDetails: CloudSubagentTaskDetail[] = [];
+			const sections: string[] = [];
+			let completedCount = 0;
+			let failedCount = 0;
+
+			try {
+				for (let i = 0; i < items.length; i++) {
+					const item = items[i];
+					const idxLabel = `[${i + 1}/${items.length}] ${item.label}`;
+
+					if (signal?.aborted) {
+						taskDetails.push({
+							label: item.label,
+							ok: false,
+							sanitization: "rules",
+							durationMs: 0,
+							error: "İptal edildi.",
+						});
+						failedCount++;
+						sections.push(
+							items.length > 1 ? `### ${idxLabel}\n\n[Hata: İptal edildi.]` : "Bulut subagent iptal edildi.",
+						);
+						break;
+					}
+
+					const res = await executeIsolatedCloudCall({
+						problem: item.task,
+						codeContext: item.codeContext,
+						expectedOutput: item.expectedOutput,
+						systemPrompt: CLOUD_SUBAGENT_SYSTEM_PROMPT,
+						target,
+						thinkingFlag,
+						sanitize: params.sanitize !== false,
+						ctx,
+						signal,
+						labelPrefix: `Bulut subagent (${item.label})`,
+						onStage(stage) {
+							const msg =
+								stage === "sanitize"
+									? `${idxLabel} · Aktif yerel model ile anonimleştiriliyor…`
+									: `${idxLabel} · Yeni izole bulut oturumunda çalışıyor (${target.provider}/${target.model})…`;
+							onUpdate?.({
+								content: [{ type: "text", text: msg }],
+								details: {
+									provider: target.provider,
+									model: target.model,
+									thinking: thinkingFlag,
+									totalTasks: items.length,
+									completedCount,
+									failedCount,
+									durationMs: Date.now() - startTime,
+									tasks: [...taskDetails],
+									isError: false,
+								},
+							});
+						},
+					});
+
+					taskDetails.push({
+						label: item.label,
+						ok: res.ok,
+						sanitization: res.sanitization,
+						sanitizerModel: res.sanitizerModel,
+						sanitizationFallback: res.sanitizationFallback,
+						durationMs: res.durationMs,
+						error: res.error,
+						stderr: res.stderr,
+						sanitizedPrompt: res.sanitizedPrompt,
+					});
+
+					if (res.ok) {
+						completedCount++;
+						sections.push(items.length > 1 ? `### ${idxLabel}\n\n${res.output}` : res.output);
+					} else {
+						failedCount++;
+						sections.push(
+							items.length > 1
+								? `### ${idxLabel}\n\n[Hata: ${res.error ?? "Başarısız oldu."}]`
+								: res.error ?? "Bulut subagent başarısız oldu.",
+						);
+						if (res.aborted) break;
+					}
+				}
+
+				const durationMs = Date.now() - startTime;
+				const combined = sections.join("\n\n");
+				const allFailed = completedCount === 0 && failedCount > 0;
+				const trunc = truncateHead(combined, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
+				let finalOutput = trunc.content;
+				if (trunc.truncated) {
+					finalOutput += `\n\n[Output truncated: ${trunc.totalBytes - trunc.outputBytes} bytes omitted. Full output preserved in tool details.]`;
+				}
+
+				return {
+					content: [{ type: "text", text: finalOutput }],
+					details: {
+						provider: target.provider,
+						model: target.model,
+						thinking: thinkingFlag,
+						totalTasks: items.length,
+						completedCount,
+						failedCount,
+						durationMs,
+						tasks: taskDetails,
+						fullOutput: trunc.truncated ? combined : undefined,
+						error: allFailed ? taskDetails[0]?.error : undefined,
+						isError: allFailed,
+					},
+					...(allFailed ? { isError: true } : {}),
+				};
+			} catch (err) {
+				const isAbort = isAbortError(err, signal);
+				const msg = isAbort ? "Bulut subagent iptal edildi." : `Beklenmeyen hata: ${errorMessage(err)}`;
+				return makeError(msg, {
+					totalTasks: items.length,
+					completedCount,
+					failedCount,
+					tasks: taskDetails,
+					durationMs: Date.now() - startTime,
+				});
+			}
+		},
+
+		renderCall(args: SubagentParams, theme, _context) {
+			const target = targetFor(args.cloud_model);
+			const count = args.tasks?.length ?? 1;
+			const firstText = args.tasks?.[0]?.task ?? args.task ?? "";
+			const preview = firstText.length > 55 ? `${firstText.slice(0, 55)}…` : firstText;
+			let text =
+				theme.fg("toolTitle", theme.bold(`cloud-subagent (${count}) `)) +
+				theme.fg("accent", `${target.provider}/${target.model}`);
+			if (args.sanitize === false) text += theme.fg("muted", " [raw]");
+			if (preview) text += `\n  ${theme.fg("dim", preview)}`;
+			return new Text(text, 0, 0);
+		},
+
+		renderResult(result, { expanded }, theme, _context) {
+			const details = result.details as CloudSubagentDetails | undefined;
+			const isError = result.isError === true || details?.isError === true;
+			const mdTheme = getMarkdownTheme();
+			const total = details?.totalTasks ?? 1;
+			const completed = details?.completedCount ?? (isError ? 0 : 1);
+			const failed = details?.failedCount ?? (isError ? 1 : 0);
+			const icon = isError ? theme.fg("error", "✗") : failed > 0 ? theme.fg("warning", "⚠") : theme.fg("success", "✓");
+			const header = `${icon} ${theme.fg("toolTitle", theme.bold("Cloud Subagent"))} ${theme.fg("accent", `${details?.provider ?? "?"}/${details?.model ?? "?"}`)} ${theme.fg("muted", `(${completed}/${total} tamamlandı)`)}`;
+
+			const content = result.content[0];
+			const text = content?.type === "text" ? content.text : "(no output)";
+
+			if (expanded) {
+				const container = new Container();
+				container.addChild(new Text(header, 0, 0));
+				if (details?.durationMs !== undefined) {
+					container.addChild(new Text(theme.fg("muted", `Toplam süre: ${formatDuration(details.durationMs)}`), 0, 0));
+				}
+				for (const t of details?.tasks ?? []) {
+					const tIcon = t.ok ? theme.fg("success", "✓") : theme.fg("error", "✗");
+					const sLabel = formatSanitizationLabel(t.sanitization, t.sanitizerModel, t.sanitizationFallback);
+					container.addChild(
+						new Text(`${tIcon} ${theme.bold(t.label)} · ${theme.fg("muted", `${sLabel} · ${formatDuration(t.durationMs)}`)}`, 0, 0),
+					);
+					if (t.error) container.addChild(new Text(theme.fg("error", `  Hata: ${t.error}`), 0, 0));
+				}
+				container.addChild(new Spacer(1));
+				container.addChild(new Text(theme.fg("muted", "─── Sonuç ───"), 0, 0));
+				if (text.trim()) container.addChild(new Markdown(text.trim(), 0, 0, mdTheme));
+				else container.addChild(new Text(theme.fg("muted", "(no output)"), 0, 0));
+
+				const payloads = (details?.tasks ?? []).filter((t) => t.sanitizedPrompt);
+				if (payloads.length > 0) {
+					container.addChild(new Spacer(1));
+					container.addChild(new Text(theme.fg("muted", "─── Buluta gönderilen izole payload(lar) ───"), 0, 0));
+					for (const t of payloads) {
+						container.addChild(new Text(theme.fg("accent", `▸ ${t.label}`), 0, 0));
+						container.addChild(new Markdown(t.sanitizedPrompt!.trim(), 0, 0, mdTheme));
+					}
+				}
+				return container;
+			}
+
+			let line = header;
+			if (details?.durationMs !== undefined) {
+				line += `  ·  ${theme.fg("muted", formatDuration(details.durationMs))}`;
+			}
+			const firstLine = (isError ? details?.error ?? text : text.trim()).split("\n")[0] ?? "";
+			if (firstLine) {
+				line += `\n${theme.fg(isError ? "error" : "toolOutput", firstLine)}`;
+			}
+			if (!isError) line += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+			return new Text(line, 0, 0);
+		},
+	});
+
+	// ── Component 4: /cloud and /cloud-task commands ──────────────────────
 	pi.registerCommand("cloud", {
 		description: "Mevcut teknik sorunu soyutlayıp izole bulut çözücüye (ask_cloud_solver) gönderir",
 		async handler(args, ctx) {
-			// Parse optional leading flags: --model <m> and --raw (no-sanitize)
-			let remaining = args.trim();
-			let cloudModel: string | undefined;
-			let raw = false;
-			for (;;) {
-				const modelMatch = /^--model\s+(\S+)\s*/.exec(remaining);
-				if (modelMatch) {
-					cloudModel = modelMatch[1];
-					remaining = remaining.slice(modelMatch[0].length).trim();
-					continue;
-				}
-				const rawMatch = /^--raw\s*/.exec(remaining);
-				if (rawMatch) {
-					raw = true;
-					remaining = remaining.slice(rawMatch[0].length).trim();
-					continue;
-				}
-				break;
-			}
-
+			const { cloudModel, raw, remaining } = parseLeadingFlags(args);
 			if (!remaining) {
 				ctx.ui.notify(
 					`Kullanım: /cloud [--model <model>] [--raw] <teknik sorun>\nHedef: ${DEFAULT_CLOUD_PROVIDER}/${DEFAULT_CLOUD_MODEL}`,
@@ -690,7 +1220,7 @@ export default function (pi: ExtensionAPI) {
 				"Aşağıdaki teknik sorun için `ask_cloud_solver` aracını kullanarak izole bulut çözümü al:",
 				`"${remaining}"`,
 				"",
-				"Önce bu sorunu projenin genel bağlamından, gerçek dosya yollarından, şirket/ürün/değişken/fonksiyon isimlerinden ve asıl iş amacından tamamen soyutlayarak saf, jenerik bir algoritma veya mühendislik problemi olarak yeniden yaz.",
+				"Önce bu sorunu ana bağlamdan, projenin amacından, gerçek dosya yollarından, şirket/ürün/değişken/fonksiyon isimlerinden tamamen soyutlayarak saf, jenerik bir algoritma veya mühendislik problemi olarak yeniden yaz.",
 				"Buradaki gerçek koda/bağlama dokunma; yalnızca izole, anonimleştirilmiş teknik temsili buluta gönder.",
 				"ask_cloud_solver'ı derhal çağır, ardından dönen çözümü doğrula ve bu projeye entegre et/açıkla.",
 				"Parametreler:",
@@ -702,6 +1232,37 @@ export default function (pi: ExtensionAPI) {
 			const dispatchTarget = cloudModel ? cloudModel : `${DEFAULT_CLOUD_PROVIDER}/${DEFAULT_CLOUD_MODEL}`;
 			pi.sendUserMessage(prompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 			ctx.ui.notify(`/cloud gönderildi → ${dispatchTarget}${raw ? " (raw)" : ""}`, "info");
+		},
+	});
+
+	pi.registerCommand("cloud-task", {
+		description: "Görevi küçük parçalara bölüp her birini ayrı izole bulut oturumunda (cloud_subagent) yaptırır",
+		async handler(args, ctx) {
+			const { cloudModel, raw, remaining } = parseLeadingFlags(args);
+			if (!remaining) {
+				ctx.ui.notify(
+					`Kullanım: /cloud-task [--model <model>] [--raw] <görev>\nHedef: ${DEFAULT_CLOUD_PROVIDER}/${DEFAULT_CLOUD_MODEL}`,
+					"info",
+				);
+				return;
+			}
+
+			const prompt = [
+				"Aşağıdaki işi küçük, bağımsız ve kendi kendine yeterli teknik alt görevlere böl ve `cloud_subagent` aracıyla ayrı, temiz izole bulut oturumlarında yaptır:",
+				`"${remaining}"`,
+				"",
+				"Kurallar:",
+				"- Ana konuşma bağlamını, projenin amacını/kimliğini, gerçek dosya yollarını, şirket/ürün/değişken/fonksiyon isimlerini ve sırları ASLA gönderme.",
+				"- Tek bir küçük görevse `task`, birden fazla bağımsız parçaysa `tasks` dizisini kullan.",
+				"- Her görev için gerekirse `expected_output` ile net çıktı formatı belirt.",
+				"- `cloud_subagent` sonuçları döndüğünde doğrula ve gerçek projeye kendin entegre et.",
+				...(cloudModel ? [`- cloud_model: "${cloudModel}"`] : []),
+				...(raw ? ["- sanitize: false"] : []),
+			].join("\n");
+
+			const dispatchTarget = cloudModel ? cloudModel : `${DEFAULT_CLOUD_PROVIDER}/${DEFAULT_CLOUD_MODEL}`;
+			pi.sendUserMessage(prompt, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+			ctx.ui.notify(`/cloud-task gönderildi → ${dispatchTarget}${raw ? " (raw)" : ""}`, "info");
 		},
 	});
 }
