@@ -45,6 +45,7 @@ import { Type, type Static } from "typebox";
 const DEFAULT_CLOUD_PROVIDER = process.env.PI_CLOUD_SOLVER_PROVIDER?.trim() || "antigravity";
 const DEFAULT_CLOUD_MODEL = process.env.PI_CLOUD_SOLVER_MODEL?.trim() || "gemini-helium";
 const DEFAULT_CLOUD_THINKING = process.env.PI_CLOUD_SOLVER_THINKING?.trim() || "high";
+const DEFAULT_SUBAGENT_THINKING = process.env.PI_CLOUD_SUBAGENT_THINKING?.trim() || "medium";
 const DEFAULT_TIMEOUT_MS = Number(process.env.PI_CLOUD_SOLVER_TIMEOUT_MS) || 300_000;
 
 const LOCAL_PROVIDERS = new Set(["home-llm", "local-llama-router", "ollama", "llama.cpp"]);
@@ -112,6 +113,12 @@ const SubagentTaskItem = Type.Object({
 			description: "Opsiyonel beklenen çıktı formatı (örn. 'Sadece TypeScript fonksiyonu döndür').",
 		}),
 	),
+	allowed_paths: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Opsiyonel alt görev bazlı dosya/dizin izin listesi. Verilirse yalnızca bu yollar erişilebilir ([] = yerel dosya araçları kapalı, sadece MCP açık).",
+		}),
+	),
 });
 
 const CloudSubagentParams = Type.Object({
@@ -137,6 +144,18 @@ const CloudSubagentParams = Type.Object({
 				"Çoklu mod: Her biri kendi temiz, ayrı izole bulut oturumunda sırayla çalıştırılacak bağımsız küçük görevler listesi.",
 			minItems: 1,
 			maxItems: 8,
+		}),
+	),
+	allowed_paths: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Erişime izin verilen dosya/dizin yolları (göreli veya mutlak). Çalışma zamanında tool_call kancasıyla zorlanır; belirtilirse `bash` varsayılan olarak kapatılır (`allow_bash: true` ile açılır). Boş dizi `[]` yalnızca MCP'ye izin verir.",
+		}),
+	),
+	allow_bash: Type.Optional(
+		Type.Boolean({
+			description:
+				"Varsayılan false (`allowed_paths` verildiğinde `bash` engellenir ki kabuk komutlarıyla kısıtlama aşılmasın). Yalnızca gerçekten gerekliyse true ver.",
 		}),
 	),
 	tools: Type.Optional(
@@ -171,8 +190,8 @@ type SubagentParams = Static<typeof CloudSubagentParams>;
 const ORCHESTRATOR_RULE = `## Reverse Subagent — İzole Bulut Çözücü ve Alt Görev Devri
 
 Ana oturumda orkestratör olarak kal. Karmaşık veya çözemediğin işleri küçük, bağımsız teknik alt parçalara böl:
-- Tek bir zor algoritma/mühendislik düğüm noktası için \`ask_cloud_solver\` aracını kullan (tam izole, araçsız/MCP'siz, anonimleştirilmiş).
-- Bölünmüş küçük, kendi kendine yeterli görevleri (tekli veya \`tasks\` dizisiyle) ayrı ve temiz bir bulut oturumunda yaptırmak için \`cloud_subagent\` aracını kullan. Varsayılan olarak araçlar ve MCP sunucuları (örn. Unreal Engine MCP, dosya/bash araçları) açıktır; ancak ana konuşma geçmişi (\`--no-session\`) ve \`AGENTS.md\`/\`CLAUDE.md\` (\`--no-context-files\`) aktarılmaz. Dosya/MCP erişimi istemiyorsan \`isolated: true\` ver.
+- Tek bir zor algoritma/mühendislik düğüm noktası için \`ask_cloud_solver\` aracını kullan (tam izole, araçsız/MCP'siz, anonimleştirilmiş, thinking: high).
+- Bölünmüş küçük, kendi kendine yeterli görevleri (tekli veya \`tasks\` dizisiyle) ayrı ve temiz bir bulut oturumunda yaptırmak için \`cloud_subagent\` aracını kullan (varsayılan thinking: medium; araçlar ve MCP sunucuları açık; ana konuşma geçmişi ve \`AGENTS.md\`/\`CLAUDE.md\` aktarılmaz). Dosya tabanlı iş devrederken erişimi sınırlandırmak için mutlaka \`allowed_paths\` ile yalnızca gereken dosya/dizinleri bildir (salt MCP görevlerinde \`allowed_paths: []\` ver).
 
 Gizlilik kuralı: Buluta yalnızca ilgili küçük görevi ve gerekli teknik detayı ver; ana konuşma bağlamını, projenin genel amacını, sırları ve API anahtarlarını paylaşma. \`ask_cloud_solver\` için gerçek dosya yolları ve ürün/değişken isimlerini de tamamen soyutla. Dönen sonuçları doğrula.`;
 
@@ -344,6 +363,7 @@ function runCloudChild(
 	sandboxDir: string,
 	signal: AbortSignal | undefined,
 	timeoutMs: number,
+	extraEnv?: Record<string, string>,
 ): Promise<ChildOutcome> {
 	return new Promise<ChildOutcome>((resolve) => {
 		const result: ChildOutcome = {
@@ -402,7 +422,7 @@ function runCloudChild(
 				cwd: sandboxDir,
 				shell: false,
 				stdio: ["ignore", "pipe", "pipe"],
-				env: { ...process.env, [CHILD_ENV_FLAG]: "1" },
+				env: { ...process.env, ...extraEnv, [CHILD_ENV_FLAG]: "1" },
 			});
 		} catch (error) {
 			result.spawnError = error instanceof Error ? error : new Error(String(error));
@@ -434,6 +454,118 @@ function runCloudChild(
 	});
 }
 
+// ─── Runtime path allowlist guard extension ──────────────────────────────
+
+const PATH_GUARD_ALLOWED_ENV = "PI_CLOUD_SUBAGENT_ALLOWED_PATHS";
+const PATH_GUARD_ALLOW_BASH_ENV = "PI_CLOUD_SUBAGENT_ALLOW_BASH";
+
+function buildPathGuardExtensionSource(): string {
+	return `import fs from "node:fs";
+import path from "node:path";
+
+const isWin = process.platform === "win32";
+const norm = (p) => {
+  const cleaned = path.resolve(p);
+  return isWin ? cleaned.toLowerCase() : cleaned;
+};
+
+function realResolve(target) {
+  let abs = path.resolve(target);
+  const suffix = [];
+  let cur = abs;
+  for (let i = 0; i < 64; i++) {
+    try {
+      const real = fs.realpathSync(cur);
+      return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      suffix.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+  return abs;
+}
+
+function stripLineRange(raw) {
+  // Handle wayfinder inline ranges like "src/a.ts:10-50" (avoid stripping Windows drive letters like "C:\\")
+  return raw.replace(/:(\\d+)(?:-\\d+)?$/, "");
+}
+
+const FS_TOOLS = new Set([
+  "read", "write", "edit", "grep", "find", "ls",
+  "read_file", "edit_file", "replace_symbol",
+  "get_file_skeleton", "get_function", "find_symbol_references", "rename_symbol",
+]);
+
+function extractPaths(input, cwd) {
+  const found = [];
+  const push = (val) => {
+    if (typeof val === "string" && val.trim()) found.push(stripLineRange(val.trim()));
+  };
+  if (input && typeof input === "object") {
+    push(input.path);
+    push(input.file);
+    push(input.target);
+    push(input.directory);
+    push(input.dir);
+    if (Array.isArray(input.paths)) for (const p of input.paths) push(p);
+    if (Array.isArray(input.edits)) for (const e of input.edits) if (e && typeof e === "object") push(e.path);
+    if (Array.isArray(input.replacements)) for (const r of input.replacements) if (r && typeof r === "object") push(r.path);
+  }
+  // For directory-scoped listing/search tools with no explicit path, they default to cwd.
+  if (found.length === 0) found.push(cwd);
+  return found;
+}
+
+export default function (pi) {
+  const rawAllowed = JSON.parse(process.env.${PATH_GUARD_ALLOWED_ENV} || "[]");
+  const allowBash = process.env.${PATH_GUARD_ALLOW_BASH_ENV} === "1";
+  const allowedEntries = rawAllowed.map((p) => {
+    const abs = path.resolve(p);
+    const real = realResolve(abs);
+    return { real: norm(real) };
+  });
+
+  const isAllowed = (candidate, cwd) => {
+    if (allowedEntries.length === 0) return false;
+    const abs = path.resolve(cwd, candidate);
+    const real = realResolve(abs);
+    const nReal = norm(real);
+    return allowedEntries.some((entry) => {
+      return nReal === entry.real || nReal.startsWith(entry.real + path.sep);
+    });
+  };
+
+  pi.on("tool_call", async (event, ctx) => {
+    const name = event.toolName;
+    if (name === "bash") {
+      if (!allowBash) {
+        return {
+          block: true,
+          reason: "bash is disabled while allowed_paths restriction is active. Use file tools on the allowed paths or MCP tools instead.",
+        };
+      }
+      return undefined;
+    }
+    if (FS_TOOLS.has(name)) {
+      const targets = extractPaths(event.input, ctx.cwd);
+      for (const t of targets) {
+        if (!isAllowed(t, ctx.cwd)) {
+          const list = rawAllowed.length ? rawAllowed.join(", ") : "(none — MCP only)";
+          return {
+            block: true,
+            reason: \`Access denied by allowed_paths guard: "\${t}". Allowed paths: \${list}\`,
+          };
+        }
+      }
+    }
+    return undefined;
+  });
+}
+`;
+}
+
 // ─── Shared isolated cloud call runner ───────────────────────────────────
 
 interface IsolatedCallInput {
@@ -446,6 +578,8 @@ interface IsolatedCallInput {
 	sanitize: boolean;
 	isolated?: boolean;
 	toolsFilter?: string;
+	allowedPaths?: string[];
+	allowBash?: boolean;
 	ctx: ExtensionContext;
 	signal?: AbortSignal;
 	onStage?: (stage: "sanitize" | "solve", sanitizedPrompt?: string, sanitization?: "llm" | "rules") => void;
@@ -531,9 +665,25 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 
 	input.onStage?.("solve", sanitizedPayload, sanitization);
 
-	const sandboxDir = isolated ? await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-cloud-solver-")) : undefined;
-	const workDir = sandboxDir ?? input.ctx.cwd;
+	let sandboxDir: string | undefined;
+	let guardDir: string | undefined;
+	const hasPathGuard = !isolated && input.allowedPaths !== undefined;
+	const resolvedAllowedPaths = hasPathGuard
+		? input.allowedPaths!.map((p) => path.resolve(input.ctx.cwd, p.trim())).filter(Boolean)
+		: undefined;
+
+	if (hasPathGuard) {
+		const notice =
+			resolvedAllowedPaths!.length > 0
+				? `## Allowed file paths (enforced)\n\nYou may access ONLY these local files/directories (plus MCP tools${input.allowBash ? " and bash" : "; bash is disabled"}):\n${resolvedAllowedPaths!.map((p) => `- ${p}`).join("\n")}`
+				: `## Allowed file paths (enforced)\n\nNo local file access is allowed${input.allowBash ? "" : " (bash is disabled)"}. Use MCP tools only.`;
+		sanitizedPayload = `${sanitizedPayload}\n\n${notice}`;
+	}
+
 	try {
+		sandboxDir = isolated ? await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-cloud-solver-")) : undefined;
+		const workDir = sandboxDir ?? input.ctx.cwd;
+		const extraEnv: Record<string, string> = {};
 		const args: string[] = [
 			"--mode",
 			"text",
@@ -548,8 +698,18 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 		];
 		if (isolated) {
 			args.push("--no-tools", "--no-mcp");
-		} else if (input.toolsFilter?.trim()) {
-			args.push("--tools", input.toolsFilter.trim());
+		} else {
+			if (input.toolsFilter?.trim()) {
+				args.push("--tools", input.toolsFilter.trim());
+			}
+			if (hasPathGuard) {
+				guardDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-cloud-guard-"));
+				const guardFile = path.join(guardDir, "path-guard.mjs");
+				await fs.promises.writeFile(guardFile, buildPathGuardExtensionSource(), { encoding: "utf-8", mode: 0o600 });
+				args.push("--extension", guardFile);
+				extraEnv[PATH_GUARD_ALLOWED_ENV] = JSON.stringify(resolvedAllowedPaths ?? []);
+				extraEnv[PATH_GUARD_ALLOW_BASH_ENV] = input.allowBash ? "1" : "0";
+			}
 		}
 		if (input.thinkingFlag) args.push("--thinking", input.thinkingFlag);
 		args.push("--system-prompt", input.systemPrompt);
@@ -558,7 +718,7 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 			: sanitizedPayload;
 		args.push("-p", "--", cliPrompt);
 
-		const outcome = await runCloudChild(args, workDir, input.signal, DEFAULT_TIMEOUT_MS);
+		const outcome = await runCloudChild(args, workDir, input.signal, DEFAULT_TIMEOUT_MS, extraEnv);
 		const durationMs = Date.now() - startTime;
 		const stderr = outcome.stderr?.trim() || undefined;
 
@@ -665,6 +825,13 @@ async function executeIsolatedCloudCall(input: IsolatedCallInput): Promise<Isola
 		if (sandboxDir) {
 			try {
 				await fs.promises.rm(sandboxDir, { recursive: true, force: true });
+			} catch {
+				/* ignore */
+			}
+		}
+		if (guardDir) {
+			try {
+				await fs.promises.rm(guardDir, { recursive: true, force: true });
 			} catch {
 				/* ignore */
 			}
@@ -778,8 +945,8 @@ export default function (pi: ExtensionAPI) {
 	if (process.env[CHILD_ENV_FLAG] === "1") return;
 
 	const targetFor = (override?: string) => resolveCloudTarget(override);
-	const currentThinkingFlag = () =>
-		DEFAULT_CLOUD_THINKING && DEFAULT_CLOUD_THINKING !== "off" ? DEFAULT_CLOUD_THINKING : undefined;
+	const currentThinkingFlag = (level: string = DEFAULT_CLOUD_THINKING) =>
+		level && level !== "off" ? level : undefined;
 
 	// ── Component 1: before_agent_start hook ──────────────────────────────
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -981,15 +1148,16 @@ export default function (pi: ExtensionAPI) {
 		label: "Cloud Subagent",
 		description: [
 			"Delegate one small, self-contained technical subtask (`task`) or a list of independent subtasks (`tasks`) to fresh, ephemeral cloud sessions.",
-			"Each subtask runs in its OWN clean session with NO parent conversation history (`--no-session`) and NO `AGENTS.md`/`CLAUDE.md` (`--no-context-files`), while keeping built-in tools and MCP servers (e.g. Unreal Engine MCP) enabled by default.",
-			"Pass `isolated: true` if you want a strict `--no-tools --no-mcp` empty temp sandbox. Pass `tools` to restrict tool/MCP access.",
+			"Each subtask runs in its OWN clean session with NO parent conversation history (`--no-session`) and NO `AGENTS.md`/`CLAUDE.md` (`--no-context-files`), with default thinking level `medium`.",
+			"Tools and MCP servers (e.g. Unreal Engine MCP) stay enabled by default. Use `allowed_paths` to enforce a runtime file/directory allowlist (`[]` = MCP only, no local files; also disables `bash` unless `allow_bash: true`).",
+			"Pass `isolated: true` if you want a strict `--no-tools --no-mcp` empty temp sandbox.",
 		].join(" "),
 		promptSnippet:
-			"Delegate small subtask(s) to fresh cloud session(s) with tools/MCP enabled (no parent history or context files).",
+			"Delegate small subtask(s) to fresh cloud session(s) (thinking: medium, tools/MCP enabled, optional allowed_paths guard).",
 		promptGuidelines: [
 			"Use cloud_subagent to hand off small, self-contained subtasks — either a single `task` or multiple independent items in `tasks`.",
-			"By default, tools and MCP servers (such as Unreal Engine MCP) are available in the child session, while parent history (`--no-session`) and `AGENTS.md`/`CLAUDE.md` (`--no-context-files`) are excluded.",
-			"Pass `isolated: true` for strict zero-tool/zero-MCP sandboxing, or `tools` to filter allowed tools/MCP patterns.",
+			"Always pass `allowed_paths` when delegating file-based tasks so the cloud session can ONLY access the exact files/directories needed (use `[]` for MCP-only tasks).",
+			"When `allowed_paths` is set, `bash` is blocked at runtime unless `allow_bash: true` is explicitly passed; MCP tools remain enabled.",
 			"Give only the scoped subtask without unrelated conversation context or overall project purpose; never include API keys or secrets.",
 		],
 		parameters: CloudSubagentParams,
@@ -997,7 +1165,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const startTime = Date.now();
 			const target = targetFor(params.cloud_model);
-			const thinkingFlag = currentThinkingFlag();
+			const thinkingFlag = currentThinkingFlag(DEFAULT_SUBAGENT_THINKING);
 			const hasSingle = Boolean(params.task && params.task.trim());
 			const hasBatch = Array.isArray(params.tasks) && params.tasks.length > 0;
 
@@ -1035,6 +1203,7 @@ export default function (pi: ExtensionAPI) {
 						task: (item.task ?? "").trim(),
 						codeContext: item.code_context?.trim() || undefined,
 						expectedOutput: item.expected_output?.trim() || undefined,
+						allowedPaths: item.allowed_paths !== undefined ? item.allowed_paths : params.allowed_paths,
 					}))
 				: [
 						{
@@ -1042,6 +1211,7 @@ export default function (pi: ExtensionAPI) {
 							task: params.task!.trim(),
 							codeContext: params.code_context?.trim() || undefined,
 							expectedOutput: params.expected_output?.trim() || undefined,
+							allowedPaths: params.allowed_paths,
 						},
 					];
 
@@ -1089,6 +1259,8 @@ export default function (pi: ExtensionAPI) {
 						sanitize: shouldSanitize,
 						isolated,
 						toolsFilter,
+						allowedPaths: item.allowedPaths,
+						allowBash: params.allow_bash === true,
 						ctx,
 						signal,
 						labelPrefix: `Bulut subagent (${item.label})`,
@@ -1191,6 +1363,9 @@ export default function (pi: ExtensionAPI) {
 				theme.fg("accent", `${target.provider}/${target.model}`);
 			if (args.isolated) text += theme.fg("muted", " [isolated]");
 			else text += theme.fg("muted", " [tools+mcp]");
+			if (args.allowed_paths !== undefined) {
+				text += theme.fg("muted", ` [paths:${args.allowed_paths.length}]`);
+			}
 			if (args.sanitize === false) text += theme.fg("muted", " [raw]");
 			if (preview) text += `\n  ${theme.fg("dim", preview)}`;
 			return new Text(text, 0, 0);
@@ -1303,7 +1478,7 @@ export default function (pi: ExtensionAPI) {
 				"",
 				"Kurallar:",
 				"- Ana konuşma bağlamını, projenin genel amacını, sırları ve API anahtarlarını ASLA gönderme.",
-				"- `cloud_subagent` oturumlarında araçlar ve MCP sunucuları (örn. Unreal Engine MCP, dosya/bash) varsayılan olarak açıktır; gerekiyorsa `tools` ile filtrele veya tam izolasyon için `isolated: true` ver.",
+				"- `cloud_subagent` oturumlarında araçlar ve MCP sunucuları (örn. Unreal Engine MCP) varsayılan olarak açıktır (thinking: medium). Dosya erişimini sınırlandırmak için mutlaka `allowed_paths` ile gereken dosya/dizinleri bildir (salt MCP görevlerinde `allowed_paths: []`).",
 				"- Tek bir küçük görevse `task`, birden fazla bağımsız parçaysa `tasks` dizisini kullan.",
 				"- Her görev için gerekirse `expected_output` ile net çıktı formatı belirt.",
 				"- `cloud_subagent` sonuçları döndüğünde doğrula ve gerekirse gerçek projeye kendin entegre et.",
